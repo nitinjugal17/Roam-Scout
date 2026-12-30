@@ -71,7 +71,9 @@ import com.example.ui.screens.PackingListScreen
 import com.example.ui.screens.PlaceDetailScreen
 import com.example.ui.screens.ScoutLabScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TourModeScreen
 import com.example.ui.screens.TravelNotesScreen
+import com.example.ui.screens.TripStoryStudioScreen
 import com.example.ui.theme.RoamScoutTheme
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -91,6 +93,8 @@ private const val ROUTE_EXPENSES = "expenses"
 private const val ROUTE_NOTES = "notes"
 private const val ROUTE_SCOUT = "scout"
 private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_TOUR = "tour"
+private const val ROUTE_STORY = "story/{sessionId}"
 private const val ROUTE_PLACE_DETAIL = "place/{placeId}"
 
 class MainActivity : ComponentActivity() {
@@ -168,6 +172,12 @@ fun RoamScoutRoot(
     val activeTravelNotes by viewModel.activeTravelNotes.collectAsStateWithLifecycle()
     val weatherForecast by viewModel.weatherForecast.collectAsStateWithLifecycle()
     val isRefreshingWeather by viewModel.isRefreshingWeather.collectAsStateWithLifecycle()
+    val tourUiState by viewModel.tourUiState.collectAsStateWithLifecycle()
+    val tourSessions by viewModel.tourSessions.collectAsStateWithLifecycle()
+    val upcomingPitStops by viewModel.upcomingPitStops.collectAsStateWithLifecycle()
+    val storyRenderProgress by viewModel.storyRenderProgress.collectAsStateWithLifecycle()
+    val storyRenderStatus by viewModel.storyRenderStatus.collectAsStateWithLifecycle()
+    val isRenderingStoryMedia by viewModel.isRenderingStoryMedia.collectAsStateWithLifecycle()
 
     var showAreaPicker by remember { mutableStateOf(false) }
 
@@ -357,7 +367,9 @@ fun RoamScoutRoot(
                                     val encoded = URLEncoder.encode(id, "UTF-8")
                                     navController.navigate("place/$encoded")
                                 },
-                                onToggleSave = viewModel::toggleSaved
+                                onToggleSave = viewModel::toggleSaved,
+                                tourModeActive = tourUiState.isRecording,
+                                onOpenTourMode = { navController.navigate(ROUTE_TOUR) }
                             )
                         }
 
@@ -529,7 +541,75 @@ fun RoamScoutRoot(
                                 onClearAllCache = viewModel::clearAllCache,
                                 onExportJson = viewModel::exportItineraryJson,
                                 onSetBaseLanguageCode = viewModel::setBaseLanguageCode,
-                                onSetAutoTranslateObscura = viewModel::setAutoTranslateObscura
+                                onSetAutoTranslateObscura = viewModel::setAutoTranslateObscura,
+                                onSetTourAutoScanKm = viewModel::setTourAutoScanKm,
+                                onSetTourBreakIntervalMin = viewModel::setTourBreakIntervalMin,
+                                onSetTourKeepLiveOnly = viewModel::setTourKeepLiveOnly,
+                                onSetTourAutoClearOnStop = viewModel::setTourAutoClearOnStop,
+                                onSetTourShowWashrooms = viewModel::setTourShowWashrooms,
+                                onSetTourShowFuelEv = viewModel::setTourShowFuelEv,
+                                onSetTourShowRestAreas = viewModel::setTourShowRestAreas,
+                                onSetTourShowShops = viewModel::setTourShowShops,
+                                onSetTourShowMedical = viewModel::setTourShowMedical,
+                                onSetTourShowParking = viewModel::setTourShowParking,
+                                onClearLiveDiscoveryOnly = viewModel::clearLiveDiscoveryData,
+                                onSetOllamaConfig = viewModel::setOllamaConfig
+                            )
+                        }
+
+                        composable(ROUTE_TOUR) {
+                            val highlights = remember(activeAreaPlaces) {
+                                activeAreaPlaces.filter { it.category == "TOURIST" || it.category == "FOOD" }
+                            }
+                            TourModeScreen(
+                                prefs = prefs,
+                                tourState = tourUiState,
+                                upcomingPitStops = upcomingPitStops,
+                                nearbyHighlights = highlights,
+                                pastSessions = tourSessions,
+                                onBack = { navController.popBackStack() },
+                                onStartTour = viewModel::startTourMode,
+                                onStopTourAndOpenStory = {
+                                    viewModel.stopTourModeAndOpenStory { sid ->
+                                        navController.navigate("story/$sid")
+                                    }
+                                },
+                                onAcknowledgeBreak = viewModel::acknowledgeTourBreak,
+                                onScanPitStops = viewModel::scanPitStopsNow,
+                                onLogMoment = viewModel::logTourMoment,
+                                onOpenPlace = { id ->
+                                    val encoded = URLEncoder.encode(id, "UTF-8")
+                                    navController.navigate("place/$encoded")
+                                },
+                                onOpenStory = { sid ->
+                                    navController.navigate("story/$sid")
+                                },
+                                onDeleteSession = viewModel::deleteTourSession
+                            )
+                        }
+
+                        composable(
+                            route = ROUTE_STORY,
+                            arguments = listOf(navArgument("sessionId") { type = NavType.LongType })
+                        ) { entry ->
+                            val sessionId = entry.arguments?.getLong("sessionId") ?: 0L
+                            val session by viewModel.observeTourSession(sessionId).collectAsStateWithLifecycle(initialValue = null)
+                            val points by viewModel.observeTourPoints(sessionId).collectAsStateWithLifecycle(initialValue = emptyList())
+                            val moments by viewModel.observeTourMoments(sessionId).collectAsStateWithLifecycle(initialValue = emptyList())
+
+                            TripStoryStudioScreen(
+                                session = session,
+                                points = points,
+                                moments = moments,
+                                isRenderingMedia = isRenderingStoryMedia,
+                                renderProgress = storyRenderProgress,
+                                renderStatus = storyRenderStatus,
+                                onBack = { navController.popBackStack() },
+                                onGenerateScript = { viewModel.generateTourStoryScript(sessionId) },
+                                onSaveScript = { text -> viewModel.saveCustomTourStoryScript(sessionId, text) },
+                                onExportCollage = { viewModel.generateTourCollage(sessionId) },
+                                onExportVideo = { viewModel.generateTourVideo(sessionId) },
+                                onDeleteMoment = viewModel::deleteTourMoment
                             )
                         }
 

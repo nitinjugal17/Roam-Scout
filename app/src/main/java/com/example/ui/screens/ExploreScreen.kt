@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.EditLocationAlt
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
@@ -90,6 +91,8 @@ fun ExploreScreen(
     onSaveCustomFoodKeyword: (String) -> Unit,
     onPlaceClick: (String) -> Unit,
     onToggleSave: (String, Boolean) -> Unit,
+    tourModeActive: Boolean = false,
+    onOpenTourMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showCustomFoodDialog by remember { mutableStateOf(false) }
@@ -156,11 +159,42 @@ fun ExploreScreen(
                                 color = Color.White.copy(alpha = 0.85f)
                             )
                         }
-                        StatusPill(
-                            isOffline = networkStatus.effectiveOffline,
-                            forcedOffline = prefs.offlineMode,
-                            onClick = onToggleOffline
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                onClick = onOpenTourMode,
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (tourModeActive) MaterialTheme.colorScheme.error else Color.White.copy(alpha = 0.22f),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("explore_tour_mode_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Route,
+                                        contentDescription = "Open Tour Mode",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = if (tourModeActive) "Live Tour" else "Tour",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            StatusPill(
+                                isOffline = networkStatus.effectiveOffline,
+                                forcedOffline = prefs.offlineMode,
+                                onClick = onToggleOffline
+                            )
+                        }
                     }
 
                     Row(

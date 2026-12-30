@@ -311,9 +311,7 @@ fun PlaceCard(
     onToggleSave: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isFood = place.category == "FOOD"
-    val accent = if (isFood) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
-    val accentBg = if (isFood) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer
+    val style = PlaceTypeVisuals.forPlace(place.category, place.subType)
     val dietaryList = remember(place.dietaryTags) {
         place.dietaryTags.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
@@ -339,13 +337,13 @@ fun PlaceCard(
                 modifier = Modifier
                     .size(48.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(accentBg),
+                    .background(style.containerColor),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (isFood) Icons.Rounded.Restaurant else Icons.Rounded.Place,
-                    contentDescription = place.subType,
-                    tint = accent,
+                    imageVector = style.icon,
+                    contentDescription = style.label,
+                    tint = style.color,
                     modifier = Modifier.size(24.dp)
                 )
             }
@@ -357,6 +355,12 @@ fun PlaceCard(
                     verticalAlignment = Alignment.Top
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        PlaceTypeBadge(
+                            category = place.category,
+                            subType = place.subType,
+                            compact = true
+                        )
+                        Spacer(Modifier.height(4.dp))
                         Text(
                             text = place.name,
                             style = MaterialTheme.typography.titleMedium,

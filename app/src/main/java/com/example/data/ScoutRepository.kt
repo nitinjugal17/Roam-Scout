@@ -17,9 +17,14 @@ import com.example.data.local.PreferencesRepository
 import com.example.data.local.ReviewSnippetEntity
 import com.example.data.local.ScoutLogEntity
 import com.example.data.local.SummaryEntity
+import com.example.data.local.TourMomentEntity
+import com.example.data.local.TourPointEntity
+import com.example.data.local.TourSessionEntity
 import com.example.data.local.TravelNoteEntity
 import com.example.data.local.TripEntity
 import com.example.data.local.WeatherForecastEntity
+import com.example.data.tour.LocalMediaExporter
+import com.example.data.tour.TripStoryGenerator
 import com.example.data.packing.PackingCatalog
 import com.example.data.packing.PackingTemplate
 import com.example.data.reminder.ItineraryReminderScheduler
@@ -78,6 +83,7 @@ class ScoutRepository(
 ) {
     private val scope = kotlinx.coroutines.CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val translator = ObscuraTranslator(llmEngine)
+    private val storyGenerator = TripStoryGenerator(llmEngine)
 
     val preferencesFlow: Flow<AppPreferences> = prefsRepo.preferencesFlow
 
@@ -116,6 +122,11 @@ class ScoutRepository(
     fun observeTravelNotes(tripId: Long): Flow<List<TravelNoteEntity>> = db.travelNoteDao().observeForTrip(tripId)
     fun observeWeatherForecast(lat: Double, lon: Double): Flow<List<WeatherForecastEntity>> =
         db.weatherForecastDao().observeForArea(WeatherClient.makeWeatherAreaKey(lat, lon))
+
+    fun observeTourSessions(): Flow<List<TourSessionEntity>> = db.tourDao().observeAllSessions()
+    fun observeTourSession(sessionId: Long): Flow<TourSessionEntity?> = db.tourDao().observeSession(sessionId)
+    fun observeTourPoints(sessionId: Long): Flow<List<TourPointEntity>> = db.tourDao().observePointsForSession(sessionId)
+    fun observeTourMoments(sessionId: Long): Flow<List<TourMomentEntity>> = db.tourDao().observeMomentsForSession(sessionId)
 
     private val _scoutProgress = MutableStateFlow(ScoutProgress())
     val scoutProgress: StateFlow<ScoutProgress> = _scoutProgress.asStateFlow()
@@ -1384,5 +1395,233 @@ class ScoutRepository(
                 if (cached.isNotEmpty()) Result.success(cached) else Result.failure(err)
             }
         )
+    }
+
+    // --- Tour Mode, Pit Stops, Live Data Lifecycle & Trip Story Studio ---
+    fun enabledPitStopCategories(prefs: AppPreferences): Set<String> = buildSet {
+        if (prefs.tourShowWashrooms) add("WASHROOM")
+        if (prefs.tourShowFuelEv) add("FUEL")
+        if (prefs.tourShowRestAreas) add("REST_AREA")
+        if (prefs.tourShowShops) add("SHOPPING")
+        if (prefs.tourShowMedical) add("MEDICAL")
+        if (prefs.tourShowParking) add("PARKING")
+    }
+
+    suspend fun discoverPitStopsAround(lat: Double, lon: Double, radiusKm: Double? = null): Result<Int> {
+        val prefs = prefsRepo.preferencesFlow.first()
+        if (networkStatus.value.effectiveOffline) {
+            return Result.failure(IllegalStateException("Offline mode active — showing cached pit stops."))
+        }
+        val enabled = enabledPitStopCategories(prefs)
+        if (enabled.isEmpty()) return Result.success(0)
+        val searchRadius = (radiusKm ?: maxOf(prefs.radiusKm, 4.0)).coerceIn(1.0, 12.0)
+
+        val started = System.currentTimeMillis()
+        val result = geoClient.discoverPitStops(
+            centerLat = lat,
+            centerLon = lon,
+            radiusKm = searchRadius,
+            enabledCategories = enabled,
+            timeoutSec = prefs.perSiteTimeoutSec
+        )
+        return result.fold(
+            onSuccess = { (pitStops, source) ->
+                val savedIds = db.placeDao().getSavedPlacesSnapshot().map { it.id }.toSet()
+                val preserved = pitStops.map { p -> p.copy(isSaved = p.id in savedIds) }
+                if (prefs.tourKeepLiveOnly) {
+                    db.placeDao().clearAllUnsaved()
+                }
+                if (preserved.isNotEmpty()) {
+                    db.placeDao().upsertPlaces(preserved)
+                }
+                log(
+                    LogStage.TOUR,
+                    LogStatus.SUCCESS,
+                    source.substringAfter("://").substringBefore('/'),
+                    "Scouted ${preserved.size} road-trip pit stop(s) within ${String.format(Locale.US, "%.1f", searchRadius)} km",
+                    latencyMs = System.currentTimeMillis() - started
+                )
+                Result.success(preserved.size)
+            },
+            onFailure = { err ->
+                log(LogStage.TOUR, LogStatus.WARNING, "Pit Stops", "Pit-stop scan failed: ${err.message?.take(80)}")
+                Result.failure(err)
+            }
+        )
+    }
+
+    suspend fun clearLiveDiscoveryOnly(): Unit = withContext(Dispatchers.IO) {
+        db.placeDao().clearAllUnsaved()
+        db.summaryDao().clearAll()
+        db.scoutLogDao().clearAll()
+        log(
+            LogStage.CACHE,
+            LogStatus.INFO,
+            "Live Data",
+            "Cleared temporary live places & summaries. Saved places, plans & recorded tours kept safe."
+        )
+    }
+
+    suspend fun startTourSession(title: String, startAreaLabel: String): Long = withContext(Dispatchers.IO) {
+        val prefs = prefsRepo.preferencesFlow.first()
+        val cleanTitle = title.trim().ifBlank { "Tour · $startAreaLabel" }
+        val id = db.tourDao().upsertSession(
+            TourSessionEntity(
+                title = cleanTitle,
+                startAreaLabel = startAreaLabel.ifBlank { prefs.centerLabel },
+                endAreaLabel = startAreaLabel.ifBlank { prefs.centerLabel },
+                startedAt = System.currentTimeMillis(),
+                status = "RECORDING"
+            )
+        )
+        log(LogStage.TOUR, LogStatus.INFO, cleanTitle, "Started live tour recording")
+        id
+    }
+
+    suspend fun recordTourBreadcrumb(
+        sessionId: Long,
+        lat: Double,
+        lon: Double,
+        speedMps: Float,
+        totalDistanceKm: Double,
+        durationMinutes: Int,
+        stopCount: Int
+    ) = withContext(Dispatchers.IO) {
+        db.tourDao().insertPoint(
+            TourPointEntity(
+                sessionId = sessionId,
+                lat = lat,
+                lon = lon,
+                speedMps = speedMps,
+                recordedAt = System.currentTimeMillis()
+            )
+        )
+        val label = prefsRepo.preferencesFlow.first().centerLabel
+        db.tourDao().updateSessionProgress(sessionId, totalDistanceKm, durationMinutes, stopCount, label)
+    }
+
+    suspend fun logTourMoment(
+        sessionId: Long,
+        placeId: String?,
+        placeName: String,
+        category: String,
+        subType: String,
+        lat: Double,
+        lon: Double,
+        note: String,
+        photoUri: String
+    ): Long = withContext(Dispatchers.IO) {
+        val id = db.tourDao().upsertMoment(
+            TourMomentEntity(
+                sessionId = sessionId,
+                placeId = placeId,
+                placeName = placeName.trim().ifBlank { "Tour Stop" },
+                category = category.uppercase(Locale.US),
+                subType = subType,
+                lat = lat,
+                lon = lon,
+                note = note.trim(),
+                photoUri = photoUri,
+                visitedAt = System.currentTimeMillis()
+            )
+        )
+        val session = db.tourDao().getSessionById(sessionId)
+        val stops = db.tourDao().getMomentsForSessionSnapshot(sessionId).size
+        if (session != null) {
+            db.tourDao().updateSessionProgress(
+                sessionId,
+                session.totalDistanceKm,
+                session.durationMinutes,
+                stops,
+                session.endAreaLabel
+            )
+        }
+        log(LogStage.TOUR, LogStatus.SUCCESS, placeName, "Logged stop in tour story${if (photoUri.isNotBlank()) " with photo" else ""}")
+        id
+    }
+
+    suspend fun deleteTourMoment(momentId: Long) = withContext(Dispatchers.IO) {
+        db.tourDao().deleteMoment(momentId)
+    }
+
+    suspend fun finishTourSession(
+        sessionId: Long,
+        totalDistanceKm: Double,
+        durationMinutes: Int,
+        autoClearLive: Boolean
+    ): TourSessionEntity? = withContext(Dispatchers.IO) {
+        val prefs = prefsRepo.preferencesFlow.first()
+        val endLabel = reverseGeocodeLabel(prefs.centerLat, prefs.centerLon)
+        val stops = db.tourDao().getMomentsForSessionSnapshot(sessionId).size
+        db.tourDao().finishSession(
+            sessionId = sessionId,
+            endedAt = System.currentTimeMillis(),
+            distKm = totalDistanceKm,
+            durMin = durationMinutes,
+            stops = stops,
+            endLabel = endLabel
+        )
+        val session = db.tourDao().getSessionById(sessionId)
+        if (session != null) {
+            val moments = db.tourDao().getMomentsForSessionSnapshot(sessionId)
+            val generated = storyGenerator.generateStoryScript(session, moments, prefs)
+            db.tourDao().updateStoryScript(sessionId, generated.script, generated.engineLabel)
+            log(LogStage.STORY, LogStatus.SUCCESS, session.title, "Drafted trip story via ${generated.engineLabel}")
+        }
+        if (autoClearLive) {
+            clearLiveDiscoveryOnly()
+        }
+        db.tourDao().getSessionById(sessionId)
+    }
+
+    suspend fun deleteTourSession(sessionId: Long) = withContext(Dispatchers.IO) {
+        db.tourDao().deleteSession(sessionId)
+    }
+
+    suspend fun generateTourStoryScript(sessionId: Long): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val prefs = prefsRepo.preferencesFlow.first()
+            val session = db.tourDao().getSessionById(sessionId) ?: error("Tour session not found")
+            val moments = db.tourDao().getMomentsForSessionSnapshot(sessionId)
+            val generated = storyGenerator.generateStoryScript(session, moments, prefs)
+            db.tourDao().updateStoryScript(sessionId, generated.script, generated.engineLabel)
+            log(LogStage.STORY, LogStatus.SUCCESS, session.title, "Generated narration script (${generated.engineLabel})")
+            generated.engineLabel
+        }
+    }
+
+    suspend fun saveCustomTourStoryScript(sessionId: Long, script: String) = withContext(Dispatchers.IO) {
+        db.tourDao().updateStoryScript(sessionId, script.trim(), "Edited Script")
+    }
+
+    suspend fun exportTripCollage(sessionId: Long): Result<java.io.File> = withContext(Dispatchers.IO) {
+        val session = db.tourDao().getSessionById(sessionId)
+            ?: return@withContext Result.failure(IllegalStateException("Tour session not found"))
+        val points = db.tourDao().getPointsForSessionSnapshot(sessionId)
+        val moments = db.tourDao().getMomentsForSessionSnapshot(sessionId)
+        val res = LocalMediaExporter.renderTripCollagePng(context, session, points, moments)
+        res.onSuccess { file ->
+            db.tourDao().updateCollagePath(sessionId, file.absolutePath)
+            log(LogStage.STORY, LogStatus.SUCCESS, session.title, "Saved trip collage PNG (${file.length() / 1024} KB)")
+        }
+        res
+    }
+
+    suspend fun exportTripVideo(
+        sessionId: Long,
+        onProgress: (Float, String) -> Unit
+    ): Result<java.io.File> = withContext(Dispatchers.IO) {
+        val session = db.tourDao().getSessionById(sessionId)
+            ?: return@withContext Result.failure(IllegalStateException("Tour session not found"))
+        val points = db.tourDao().getPointsForSessionSnapshot(sessionId)
+        val moments = db.tourDao().getMomentsForSessionSnapshot(sessionId)
+        val res = LocalMediaExporter.renderTripVideoMp4(context, session, points, moments, onProgress)
+        res.onSuccess { file ->
+            db.tourDao().updateVideoPath(sessionId, file.absolutePath)
+            log(LogStage.STORY, LogStatus.SUCCESS, session.title, "Rendered MP4 story video (${file.length() / 1024} KB)")
+        }.onFailure { err ->
+            log(LogStage.STORY, LogStatus.ERROR, session.title, "Video render failed: ${err.message?.take(90)}")
+        }
+        res
     }
 }

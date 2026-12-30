@@ -80,6 +80,7 @@ import com.example.data.model.SummaryEngine
 import com.example.data.remote.GoogleMapsIntentHelper
 import com.example.ui.Formatters
 import com.example.ui.components.GuardedDrawableImage
+import com.example.ui.components.PlaceTypeBadge
 import com.example.ui.components.SandboxBrowserDialog
 import com.example.ui.components.ScheduleStopBottomSheet
 import com.example.ui.theme.PositiveEmerald
@@ -226,17 +227,10 @@ fun PlaceDetailScreen(
                         .align(Alignment.BottomStart)
                         .padding(16.dp)
                 ) {
-                    Surface(
-                        color = if (isFood) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = "${place.subType}${if (place.cuisine.isNotBlank()) " · ${place.cuisine}" else ""}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                    PlaceTypeBadge(
+                        category = place.category,
+                        subType = if (place.cuisine.isNotBlank()) "${place.subType} · ${place.cuisine}" else place.subType
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text(
                         text = place.name,

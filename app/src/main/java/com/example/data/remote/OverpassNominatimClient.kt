@@ -179,6 +179,256 @@ class OverpassNominatimClient(
     }
 
     /**
+     * Discovers road-trip pit stops along the current position: washrooms (accessible, baby-change,
+     * free/paid, gender-neutral, 24/7), fuel & EV charging stations, rest areas & service plazas,
+     * break shops/convenience/supermarkets, pharmacies/clinics, and parking.
+     */
+    suspend fun discoverPitStops(
+        centerLat: Double,
+        centerLon: Double,
+        radiusKm: Double,
+        enabledCategories: Set<String>,
+        timeoutSec: Int
+    ): Result<Pair<List<PlaceEntity>, String>> = withContext(Dispatchers.IO) {
+        if (enabledCategories.isEmpty()) {
+            return@withContext Result.success(emptyList<PlaceEntity>() to "disabled")
+        }
+        val radiusMeters = (radiusKm * 1000.0).toInt().coerceIn(800, 15000)
+        val areaKey = makeAreaKey(centerLat, centerLon, radiusKm)
+        val query = buildPitStopQuery(centerLat, centerLon, radiusMeters, enabledCategories)
+
+        var lastError: Exception? = null
+        for (endpoint in overpassMirrors) {
+            try {
+                val client = httpClient.newBuilder()
+                    .readTimeout(timeoutSec.toLong().coerceIn(10, 35), TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .header("User-Agent", USER_AGENT)
+                    .post("data=${URLEncoder.encode(query, "UTF-8")}".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    .build()
+
+                client.newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Pit-stop Overpass mirror returned HTTP ${response.code}")
+                    }
+                    val raw = response.body?.string().orEmpty()
+                    val places = parsePitStopsJson(
+                        raw = raw,
+                        centerLat = centerLat,
+                        centerLon = centerLon,
+                        areaKey = areaKey
+                    )
+                    if (places.isNotEmpty()) {
+                        return@withContext Result.success(places to endpoint)
+                    }
+                    lastError = IOException("Empty pit-stop response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                }
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (lastError?.message?.startsWith("Empty pit-stop response") == true) {
+            Result.success(emptyList<PlaceEntity>() to overpassMirrors.last())
+        } else {
+            Result.failure(lastError ?: IOException("All Overpass mirrors failed for pit stops"))
+        }
+    }
+
+    private fun buildPitStopQuery(
+        lat: Double,
+        lon: Double,
+        radiusMeters: Int,
+        enabled: Set<String>
+    ): String {
+        val clauses = buildList {
+            if ("WASHROOM" in enabled) {
+                add(String.format(Locale.US, """node["amenity"="toilets"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+                add(String.format(Locale.US, """way["amenity"="toilets"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+            if ("FUEL" in enabled) {
+                add(String.format(Locale.US, """node["amenity"~"^(fuel|charging_station)$"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+                add(String.format(Locale.US, """way["amenity"~"^(fuel|charging_station)$"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+            if ("REST_AREA" in enabled) {
+                add(String.format(Locale.US, """node["highway"~"^(rest_area|services)$"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+                add(String.format(Locale.US, """way["highway"~"^(rest_area|services)$"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+                add(String.format(Locale.US, """node["tourism"="picnic_site"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+            if ("SHOPPING" in enabled) {
+                add(String.format(Locale.US, """node["shop"~"^(convenience|supermarket|bakery|department_store)$"]["name"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+            if ("MEDICAL" in enabled) {
+                add(String.format(Locale.US, """node["amenity"~"^(pharmacy|clinic|hospital)$"]["name"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+            if ("PARKING" in enabled) {
+                add(String.format(Locale.US, """node["amenity"="parking"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+                add(String.format(Locale.US, """way["amenity"="parking"]["name"](around:%d,%f,%f);""", radiusMeters, lat, lon))
+            }
+        }
+        return """
+            [out:json][timeout:20];
+            (
+              ${clauses.joinToString("\n              ")}
+            );
+            out center tags 120;
+        """.trimIndent()
+    }
+
+    private fun parsePitStopsJson(
+        raw: String,
+        centerLat: Double,
+        centerLon: Double,
+        areaKey: String
+    ): List<PlaceEntity> {
+        val root = JSONObject(raw)
+        val elements = root.optJSONArray("elements") ?: return emptyList()
+        val seen = mutableSetOf<String>()
+        val results = mutableListOf<PlaceEntity>()
+
+        for (i in 0 until elements.length()) {
+            val el = elements.optJSONObject(i) ?: continue
+            val tags = el.optJSONObject("tags") ?: continue
+            val lat = when {
+                el.has("lat") -> el.optDouble("lat")
+                el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lat")
+                else -> continue
+            }
+            val lon = when {
+                el.has("lon") -> el.optDouble("lon")
+                el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lon")
+                else -> continue
+            }
+
+            val amenity = tags.optString("amenity")
+            val highway = tags.optString("highway")
+            val tourism = tags.optString("tourism")
+            val shop = tags.optString("shop")
+            val hours = tags.optString("opening_hours")
+
+            val (category, subType, fallbackName) = when {
+                amenity == "toilets" -> {
+                    val wcType = when {
+                        tags.optString("wheelchair") == "yes" -> "Accessible WC"
+                        tags.optString("changing_table") == "yes" -> "Family Washroom"
+                        tags.optString("unisex") == "yes" -> "All-Gender WC"
+                        else -> "Public Washroom"
+                    }
+                    Triple("WASHROOM", wcType, wcType)
+                }
+                amenity == "charging_station" -> Triple("FUEL", "EV Charger", "EV Charging Station")
+                amenity == "fuel" -> Triple("FUEL", "Fuel Station", "Gas / Fuel Station")
+                highway == "services" -> Triple("REST_AREA", "Service Plaza", "Highway Service Plaza")
+                highway == "rest_area" -> Triple("REST_AREA", "Rest Area", "Roadside Rest Area")
+                tourism == "picnic_site" -> Triple("REST_AREA", "Picnic Stop", "Picnic Break Stop")
+                shop.isNotBlank() -> {
+                    val label = when (shop) {
+                        "convenience" -> "Convenience Store"
+                        "supermarket" -> "Supermarket"
+                        "bakery" -> "Bakery Stop"
+                        else -> "Break Shop"
+                    }
+                    Triple("SHOPPING", label, label)
+                }
+                amenity == "pharmacy" -> Triple("MEDICAL", "Pharmacy", "Pharmacy")
+                amenity == "clinic" -> Triple("MEDICAL", "Clinic", "Medical Clinic")
+                amenity == "hospital" -> Triple("MEDICAL", "Hospital", "Hospital")
+                amenity == "parking" -> Triple("PARKING", "Parking", "Parking Lot")
+                else -> continue
+            }
+
+            val rawName = tags.optString("name").trim()
+                .ifBlank { tags.optString("operator").trim().takeIf { it.isNotBlank() }?.let { "$it $fallbackName" } ?: fallbackName }
+            val dedupeKey = "${category}_${rawName.lowercase(Locale.US)}_${String.format(Locale.US, "%.3f_%.3f", lat, lon)}"
+            if (!seen.add(dedupeKey)) continue
+
+            val pitTags = buildList {
+                if (category == "WASHROOM") {
+                    when (tags.optString("fee")) {
+                        "no" -> add("Free")
+                        "yes" -> add("Paid")
+                    }
+                    if (tags.optString("wheelchair") in listOf("yes", "designated")) add("Wheelchair WC")
+                    if (tags.optString("changing_table") == "yes") add("Baby Change")
+                    if (tags.optString("unisex") == "yes") add("Gender-Neutral")
+                    if (tags.optString("access") == "customers") add("Customers")
+                    if (tags.optString("drinkable") == "yes" || tags.optString("drinking_water") == "yes") add("Water")
+                }
+                if (category == "FUEL") {
+                    if (amenity == "charging_station") add("EV Charge")
+                    if (tags.optString("fuel:diesel") == "yes") add("Diesel")
+                    if (tags.optString("fuel:octane_95") == "yes" || tags.optString("fuel:gasoline") == "yes") add("Petrol")
+                    if (tags.optString("shop") == "yes" || tags.optString("convenience") == "yes") add("Mini-Mart")
+                    if (tags.optString("toilets") == "yes") add("Has WC")
+                }
+                if (category == "REST_AREA") {
+                    if (tags.optString("toilets") == "yes") add("Has WC")
+                    if (tags.optString("picnic_table") == "yes") add("Picnic Tables")
+                    if (tags.optString("drinking_water") == "yes") add("Water")
+                }
+                if (category == "PARKING") {
+                    when (tags.optString("fee")) {
+                        "no" -> add("Free Parking")
+                        "yes" -> add("Paid")
+                    }
+                    if (tags.optString("supervised") == "yes") add("Guarded")
+                    if (tags.optString("park_ride") == "yes") add("Park & Ride")
+                }
+                if (hours.contains("24/7")) add("24/7")
+            }.distinct()
+
+            val street = tags.optString("addr:street")
+            val house = tags.optString("addr:housenumber")
+            val city = tags.optString("addr:city")
+            val address = listOfNotNull(
+                "$house $street".trim().ifBlank { null },
+                city.ifBlank { null }
+            ).joinToString(", ")
+
+            val dist = distanceKm(centerLat, centerLon, lat, lon)
+            val desc = buildString {
+                append(subType)
+                if (pitTags.isNotEmpty()) append(" · ${pitTags.joinToString(" · ")}")
+                else append(" · Road-trip pit stop")
+            }
+
+            val idPrefix = "${el.optString("type")}_${el.optLong("id")}"
+            results.add(
+                PlaceEntity(
+                    id = "pit_${idPrefix}",
+                    name = rawName,
+                    category = category,
+                    subType = subType,
+                    lat = lat,
+                    lon = lon,
+                    distanceKm = dist,
+                    cuisine = "",
+                    dietaryTags = pitTags.joinToString(","),
+                    address = address,
+                    openingHours = hours,
+                    website = normalizeUrl(tags.optString("website").ifBlank { tags.optString("contact:website") }),
+                    wikipediaTitle = "",
+                    phone = tags.optString("phone").ifBlank { tags.optString("contact:phone") },
+                    ratingSignal = if (pitTags.size >= 2) 4.4f else 4.0f,
+                    reviewCount = 0,
+                    menuCount = 0,
+                    shortDescription = desc,
+                    isSaved = false,
+                    areaKey = areaKey
+                )
+            )
+        }
+
+        // Balance across pit-stop categories, closest first
+        return results
+            .groupBy { it.category }
+            .flatMap { (_, list) -> list.sortedBy { it.distanceKm }.take(12) }
+            .sortedBy { it.distanceKm }
+            .take(55)
+    }
+
+    /**
      * Resilient fallback discovery using Wikipedia GeoSearch API so changing location anywhere
      * on Earth returns real nearby landmarks even if Overpass mirrors rate-limit or fail.
      */

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
@@ -113,12 +114,26 @@ fun SettingsScreen(
     onExportJson: suspend () -> String,
     onSetBaseLanguageCode: (String) -> Unit = {},
     onSetAutoTranslateObscura: (Boolean) -> Unit = {},
+    onSetTourAutoScanKm: (Double) -> Unit = {},
+    onSetTourBreakIntervalMin: (Int) -> Unit = {},
+    onSetTourKeepLiveOnly: (Boolean) -> Unit = {},
+    onSetTourAutoClearOnStop: (Boolean) -> Unit = {},
+    onSetTourShowWashrooms: (Boolean) -> Unit = {},
+    onSetTourShowFuelEv: (Boolean) -> Unit = {},
+    onSetTourShowRestAreas: (Boolean) -> Unit = {},
+    onSetTourShowShops: (Boolean) -> Unit = {},
+    onSetTourShowMedical: (Boolean) -> Unit = {},
+    onSetTourShowParking: (Boolean) -> Unit = {},
+    onClearLiveDiscoveryOnly: () -> Unit = {},
+    onSetOllamaConfig: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var modelUrl by remember(prefs.llmDownloadUrl) { mutableStateOf(prefs.llmDownloadUrl) }
     var remoteEndpoint by remember(prefs.remoteObscuraEndpoint) { mutableStateOf(prefs.remoteObscuraEndpoint) }
+    var ollamaEndpoint by remember(prefs.ollamaEndpoint) { mutableStateOf(prefs.ollamaEndpoint) }
+    var ollamaModel by remember(prefs.ollamaModelName) { mutableStateOf(prefs.ollamaModelName) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
     val modelPicker = rememberLauncherForActivityResult(
@@ -569,6 +584,153 @@ fun SettingsScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("Clear Cache")
                     }
+                }
+            }
+        }
+
+        // Tour Mode, Pit Stops & Break Alerts
+        item {
+            SettingsSectionCard(
+                icon = Icons.Rounded.Route,
+                title = "Tour Mode & Pit Stops",
+                subtitle = "Continuous scouting thresholds, break reminders & road-trip filters"
+            ) {
+                LabeledSlider(
+                    label = "Auto-scan after moving",
+                    valueText = "${String.format(Locale.US, "%.1f", prefs.tourAutoScanKm)} km",
+                    value = prefs.tourAutoScanKm.toFloat(),
+                    range = 0.5f..5f,
+                    onChange = { onSetTourAutoScanKm(it.toDouble()) }
+                )
+                LabeledSlider(
+                    label = "Break reminder interval",
+                    valueText = "${prefs.tourBreakIntervalMin} min",
+                    value = prefs.tourBreakIntervalMin.toFloat(),
+                    range = 20f..240f,
+                    onChange = { onSetTourBreakIntervalMin(it.toInt()) }
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Pit-stop types to show in Tour Mode & Map",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = prefs.tourShowWashrooms,
+                        onClick = { onSetTourShowWashrooms(!prefs.tourShowWashrooms) },
+                        label = { Text("Washrooms") },
+                        modifier = Modifier.testTag("toggle_pit_washrooms")
+                    )
+                    FilterChip(
+                        selected = prefs.tourShowFuelEv,
+                        onClick = { onSetTourShowFuelEv(!prefs.tourShowFuelEv) },
+                        label = { Text("Fuel / EV") },
+                        modifier = Modifier.testTag("toggle_pit_fuel")
+                    )
+                    FilterChip(
+                        selected = prefs.tourShowRestAreas,
+                        onClick = { onSetTourShowRestAreas(!prefs.tourShowRestAreas) },
+                        label = { Text("Rest Areas") },
+                        modifier = Modifier.testTag("toggle_pit_rest")
+                    )
+                    FilterChip(
+                        selected = prefs.tourShowShops,
+                        onClick = { onSetTourShowShops(!prefs.tourShowShops) },
+                        label = { Text("Break Shops") },
+                        modifier = Modifier.testTag("toggle_pit_shops")
+                    )
+                    FilterChip(
+                        selected = prefs.tourShowMedical,
+                        onClick = { onSetTourShowMedical(!prefs.tourShowMedical) },
+                        label = { Text("Medical") },
+                        modifier = Modifier.testTag("toggle_pit_medical")
+                    )
+                    FilterChip(
+                        selected = prefs.tourShowParking,
+                        onClick = { onSetTourShowParking(!prefs.tourShowParking) },
+                        label = { Text("Parking") },
+                        modifier = Modifier.testTag("toggle_pit_parking")
+                    )
+                }
+            }
+        }
+
+        // Data Lifecycle (Live vs Recorded)
+        item {
+            SettingsSectionCard(
+                icon = Icons.Rounded.Storage,
+                title = "Live Data Lifecycle",
+                subtitle = "Keep only live nearby data or auto-clear after each tour without losing recorded stories"
+            ) {
+                SwitchRow(
+                    title = "Keep only live trip data",
+                    subtitle = "Clears old unsaved places automatically before each new pit-stop scan",
+                    checked = prefs.tourKeepLiveOnly,
+                    onCheckedChange = onSetTourKeepLiveOnly
+                )
+                SwitchRow(
+                    title = "Auto-clear live data when tour stops",
+                    subtitle = "Keeps saved places, itineraries & recorded trip stories intact",
+                    checked = prefs.tourAutoClearOnStop,
+                    onCheckedChange = onSetTourAutoClearOnStop
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onClearLiveDiscoveryOnly,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("clear_live_data_button")
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Clear Live Data Now (Keep Stories)")
+                }
+            }
+        }
+
+        // Optional Local Ollama LLM for Trip Story Narration
+        item {
+            SettingsSectionCard(
+                icon = Icons.Rounded.AutoAwesome,
+                title = "Local Story LLM (Optional Ollama)",
+                subtitle = "Pairs with built-in MediaPipe/extractive narration and local MP4 rendering"
+            ) {
+                OutlinedTextField(
+                    value = ollamaEndpoint,
+                    onValueChange = { ollamaEndpoint = it },
+                    label = { Text("Ollama HTTP URL (optional)") },
+                    placeholder = { Text("http://192.168.1.50:11434") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ollama_endpoint_input")
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = ollamaModel,
+                    onValueChange = { ollamaModel = it },
+                    label = { Text("Model Name") },
+                    placeholder = { Text("llama3.2:1b") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ollama_model_input")
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { onSetOllamaConfig(ollamaEndpoint, ollamaModel) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("save_ollama_config_button")
+                ) {
+                    Text("Save Narration Settings")
                 }
             }
         }

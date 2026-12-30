@@ -80,6 +80,9 @@ import com.example.data.remote.GoogleMapsIntentHelper
 import com.example.data.remote.OsmTileCacheHelper
 import com.example.ui.Formatters
 import com.example.ui.components.GoogleMapsEmbedView
+import com.example.ui.components.PlaceTypeBadge
+import com.example.ui.components.PlaceTypeDot
+import com.example.ui.components.PlaceTypeVisuals
 import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import org.osmdroid.events.MapEventsReceiver
@@ -136,16 +139,25 @@ fun MapScreen(
                 (!onlyBookmarkedItinerary || p.isSaved || p.id in scheduledPlaceIds)
         }
     }
+    val pitStopsCount = remember(places, onlyBookmarkedItinerary, scheduledPlaceIds) {
+        places.count { p ->
+            PlaceTypeVisuals.isPitStop(p.category) &&
+                (!onlyBookmarkedItinerary || p.isSaved || p.id in scheduledPlaceIds)
+        }
+    }
     val bookmarkedItineraryCount = remember(places, selectedCategories, scheduledPlaceIds) {
         places.count { p ->
-            val catOk = selectedCategories.isEmpty() || p.category in selectedCategories
+            val catOk = selectedCategories.isEmpty() || p.category in selectedCategories ||
+                ("PIT_STOPS" in selectedCategories && PlaceTypeVisuals.isPitStop(p.category))
             catOk && (p.isSaved || p.id in scheduledPlaceIds)
         }
     }
 
     val visiblePlaces = remember(places, selectedCategories, onlyBookmarkedItinerary, scheduledPlaceIds) {
         places.filter { p ->
-            val catOk = selectedCategories.isEmpty() || p.category in selectedCategories
+            val catOk = selectedCategories.isEmpty() ||
+                p.category in selectedCategories ||
+                ("PIT_STOPS" in selectedCategories && PlaceTypeVisuals.isPitStop(p.category))
             val bookmarkOk = !onlyBookmarkedItinerary || p.isSaved || p.id in scheduledPlaceIds
             catOk && bookmarkOk
         }
@@ -266,11 +278,11 @@ fun MapScreen(
                 }
                 mv.overlays.add(centerMarker)
 
-                // Filtered place pins
+                // Filtered place pins with unified color-coded place-type indicators
                 visiblePlaces.forEach { place ->
-                    val isFood = place.category == "FOOD"
+                    val style = PlaceTypeVisuals.forPlace(place.category, place.subType)
                     val isBookmarkedOrPlanned = place.isSaved || place.id in scheduledPlaceIds
-                    val pinColor = if (isFood) secondaryColorInt else primaryColorInt
+                    val pinColor = style.colorInt()
                     val strokeColor = if (isBookmarkedOrPlanned) bookmarkColorInt else AndroidColor.WHITE
                     val strokePx = if (isBookmarkedOrPlanned) 6 else 4
                     val sizePx = if (isBookmarkedOrPlanned) 40 else 34
@@ -508,6 +520,34 @@ fun MapScreen(
                 }
 
                 item {
+                    val isSelected = "PIT_STOPS" in selectedCategories
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            selectedCategories = if (isSelected) selectedCategories - "PIT_STOPS" else selectedCategories + "PIT_STOPS"
+                        },
+                        label = { Text("Pit Stops ($pitStopsCount)") },
+                        leadingIcon = {
+                            Icon(
+                                PlaceTypeVisuals.forPlace("WASHROOM").icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            selectedContainerColor = PlaceTypeVisuals.forPlace("WASHROOM").color,
+                            selectedLabelColor = Color.White,
+                            selectedLeadingIconColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("map_filter_pit_stops")
+                    )
+                }
+
+                item {
                     FilterChip(
                         selected = onlyBookmarkedItinerary,
                         onClick = { onlyBookmarkedItinerary = !onlyBookmarkedItinerary },
@@ -612,23 +652,26 @@ fun MapScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            val previewStyle = PlaceTypeVisuals.forPlace(place.category, place.subType)
                             Box(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isFood) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer),
+                                    .background(previewStyle.containerColor),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (isFood) Icons.Rounded.Restaurant else Icons.Rounded.Place,
-                                    contentDescription = place.subType,
-                                    tint = if (isFood) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                    imageVector = previewStyle.icon,
+                                    contentDescription = previewStyle.label,
+                                    tint = previewStyle.color
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
+                                PlaceTypeBadge(category = place.category, subType = place.subType, compact = true)
+                                Spacer(Modifier.height(2.dp))
                                 Text(place.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${place.subType} · ${Formatters.distance(place.distanceKm, prefs.distanceUnit)} · ${place.reviewCount} sources",
+                                    "${Formatters.distance(place.distanceKm, prefs.distanceUnit)} · ${place.reviewCount} sources",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -730,11 +773,20 @@ fun MapScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            LegendDot(MaterialTheme.colorScheme.primary, "Sights")
-                            LegendDot(MaterialTheme.colorScheme.secondary, "Food")
-                            LegendRingDot(PositiveEmerald, "Saved/Plan")
+                        LazyRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            item { PlaceTypeDot("TOURIST", "Sight") }
+                            item { PlaceTypeDot("FOOD", "Dining") }
+                            item { PlaceTypeDot("WASHROOM", "WC") }
+                            item { PlaceTypeDot("FUEL", "Fuel") }
+                            item { PlaceTypeDot("REST_AREA", "Rest") }
+                            item { PlaceTypeDot("SHOPPING", "Shop") }
+                            item { LegendRingDot(PositiveEmerald, "Saved") }
                         }
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             text = "Radius ${Formatters.distance(radiusSlider.toDouble(), prefs.distanceUnit)}",
                             style = MaterialTheme.typography.labelLarge,

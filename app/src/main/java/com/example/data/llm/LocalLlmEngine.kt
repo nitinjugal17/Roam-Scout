@@ -617,5 +617,14 @@ class LocalLlmEngine(private val context: Context) {
         raw?.takeIf { it.isNotBlank() && it.length < clean.length * 4 + 80 }
     }
 
+    suspend fun generateCustomText(prompt: String, maxChars: Int = 900): String? = withContext(Dispatchers.Default) {
+        val llm = llmInstance
+        if (llm == null || !_status.value.isLoaded) return@withContext null
+        val raw = runCatching {
+            inferenceMutex.withLock { llm.generateResponse(prompt) }
+        }.getOrNull()?.trim()
+        raw?.takeIf { it.isNotBlank() }?.take(maxChars)
+    }
+
     private fun formatDist(km: Double): String = String.format(Locale.US, "%.1f km", km)
 }

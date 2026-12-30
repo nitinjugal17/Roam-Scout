@@ -17,9 +17,16 @@ import com.example.data.local.PlaceEntity
 import com.example.data.local.ReviewSnippetEntity
 import com.example.data.local.ScoutLogEntity
 import com.example.data.local.SummaryEntity
+import com.example.data.local.TourMomentEntity
+import com.example.data.local.TourPointEntity
+import com.example.data.local.TourSessionEntity
 import com.example.data.local.TravelNoteEntity
 import com.example.data.local.TripEntity
 import com.example.data.local.WeatherForecastEntity
+import com.example.data.tour.TourModeEngine
+import com.example.data.tour.TourUiState
+import com.example.data.tour.UpcomingPitStop
+import com.example.ui.components.PlaceTypeVisuals
 import com.example.data.packing.PackingCatalog
 import com.example.data.packing.PackingTemplate
 import com.example.data.packing.SmartSuggestion
@@ -55,6 +62,7 @@ enum class ExploreFilter(val label: String) {
     ALL("All"),
     TOURIST("Sights"),
     FOOD("Food"),
+    PIT_STOPS("Pit Stops"),
     SAVED("Saved")
 }
 
@@ -62,6 +70,7 @@ enum class ExploreFilter(val label: String) {
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repo = (application as RoamScoutApp).repository
+    private val tourEngine = TourModeEngine(application)
 
     val preferences: StateFlow<AppPreferences> = repo.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
@@ -134,6 +143,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isRefreshingWeather = MutableStateFlow(false)
     val isRefreshingWeather: StateFlow<Boolean> = _isRefreshingWeather.asStateFlow()
 
+    val tourUiState: StateFlow<TourUiState> = tourEngine.state
+    val tourSessions: StateFlow<List<TourSessionEntity>> = repo.observeTourSessions()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _storyRenderProgress = MutableStateFlow(0f)
+    val storyRenderProgress: StateFlow<Float> = _storyRenderProgress.asStateFlow()
+
+    private val _storyRenderStatus = MutableStateFlow("")
+    val storyRenderStatus: StateFlow<String> = _storyRenderStatus.asStateFlow()
+
+    private val _isRenderingStoryMedia = MutableStateFlow(false)
+    val isRenderingStoryMedia: StateFlow<Boolean> = _isRenderingStoryMedia.asStateFlow()
+
+    val upcomingPitStops: StateFlow<List<UpcomingPitStop>> = combine(
+        allPlaces,
+        tourUiState,
+        preferences
+    ) { places, tour, prefs ->
+        val originLat = tour.currentLat ?: prefs.centerLat
+        val originLon = tour.currentLon ?: prefs.centerLon
+        TourModeEngine.computeUpcomingPitStops(
+            places = places,
+            originLat = originLat,
+            originLon = originLon,
+            speedKmh = tour.currentSpeedKmh,
+            enabledCategories = repo.enabledPitStopCategories(prefs),
+            maxCount = 24
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val packingSuggestions: StateFlow<List<SmartSuggestion>> = combine(
         activeTrip,
         activeTripItems,
@@ -204,6 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ExploreFilter.ALL -> true
                 ExploreFilter.TOURIST -> p.category == "TOURIST"
                 ExploreFilter.FOOD -> p.category == "FOOD"
+                ExploreFilter.PIT_STOPS -> PlaceTypeVisuals.isPitStop(p.category)
                 ExploreFilter.SAVED -> p.isSaved
             }
             val q = query.trim().lowercase(Locale.US)
@@ -251,12 +291,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Automatically ensure 5-day weather is cached when online & location changes
         viewModelScope.launch {
-            preferences.collect {
+            preferences.collect { p ->
+                tourEngine.updateSettings(p.tourAutoScanKm, p.tourBreakIntervalMin)
                 if (!networkStatus.value.effectiveOffline) {
                     repo.refreshWeatherForecast(force = false)
                 }
             }
         }
+        setupTourCallbacks()
+    }
+
+    private fun setupTourCallbacks() {
+        tourEngine.onBreadcrumb = { lat, lon, speedMps ->
+            val st = tourEngine.state.value
+            val sid = st.activeSessionId
+            if (sid != null) {
+                viewModelScope.launch {
+                    repo.recordTourBreadcrumb(
+                        sessionId = sid,
+                        lat = lat,
+                        lon = lon,
+                        speedMps = speedMps,
+                        totalDistanceKm = st.totalDistanceKm,
+                        durationMinutes = st.elapsedMinutes,
+                        stopCount = st.momentCount
+                    )
+                }
+            }
+        }
+        tourEngine.onAutoScanNeeded = { lat, lon ->
+            viewModelScope.launch {
+                val label = repo.reverseGeocodeLabel(lat, lon)
+                repo.prefsRepo.setCenter(lat, lon, label)
+                if (!networkStatus.value.effectiveOffline) {
+                    tourEngine.setScanningPitStops(true, "Scouting $label for sights, food & pit stops...")
+                    repo.discoverArea(deepScoutAfter = false)
+                    repo.discoverPitStopsAround(lat, lon)
+                    tourEngine.setScanningPitStops(false, "Live around $label")
+                }
+            }
+        }
+        tourEngine.onBreakDueChanged = { due, mins ->
+            if (due) {
+                _snackbarEvents.tryEmit("Break recommended! You've been traveling for $mins min — check upcoming pit stops.")
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        tourEngine.shutdown()
     }
 
     fun refreshWeather(force: Boolean = true) {
@@ -836,5 +920,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.removeActiveModel()
             _snackbarEvents.tryEmit("Removed local model; extractive summarizer active")
         }
+    }
+
+    // --- Tour Mode & Story Studio ---
+    fun observeTourSession(sessionId: Long): Flow<TourSessionEntity?> = repo.observeTourSession(sessionId)
+    fun observeTourPoints(sessionId: Long): Flow<List<TourPointEntity>> = repo.observeTourPoints(sessionId)
+    fun observeTourMoments(sessionId: Long): Flow<List<TourMomentEntity>> = repo.observeTourMoments(sessionId)
+
+    fun startTourMode(title: String = "") {
+        viewModelScope.launch {
+            val prefs = repo.preferencesFlow.first()
+            val sessionTitle = title.trim().ifBlank { "${prefs.centerLabel} Road Tour" }
+            val sessionId = repo.startTourSession(sessionTitle, prefs.centerLabel)
+            repo.prefsRepo.setTourModeEnabled(true)
+            tourEngine.startTour(
+                sessionId = sessionId,
+                title = sessionTitle,
+                initialLat = prefs.centerLat,
+                initialLon = prefs.centerLon,
+                autoScanKm = prefs.tourAutoScanKm,
+                breakIntervalMinutes = prefs.tourBreakIntervalMin
+            )
+            _snackbarEvents.tryEmit("Tour Mode active — recording & scouting pit stops")
+            if (!networkStatus.value.effectiveOffline) {
+                scanPitStopsNow()
+            }
+        }
+    }
+
+    fun stopTourModeAndOpenStory(onFinished: (Long) -> Unit) {
+        viewModelScope.launch {
+            val snapshot = tourEngine.stopTour()
+            repo.prefsRepo.setTourModeEnabled(false)
+            val sid = snapshot.activeSessionId ?: return@launch
+            val prefs = repo.preferencesFlow.first()
+            repo.finishTourSession(
+                sessionId = sid,
+                totalDistanceKm = snapshot.totalDistanceKm,
+                durationMinutes = snapshot.elapsedMinutes.coerceAtLeast(1),
+                autoClearLive = prefs.tourAutoClearOnStop
+            )
+            _snackbarEvents.tryEmit("Tour saved! Ready in Story Studio.")
+            onFinished(sid)
+        }
+    }
+
+    fun acknowledgeTourBreak() {
+        tourEngine.acknowledgeBreak()
+        _snackbarEvents.tryEmit("Break logged — timer reset")
+    }
+
+    fun scanPitStopsNow() {
+        viewModelScope.launch {
+            val prefs = repo.preferencesFlow.first()
+            val lat = tourUiState.value.currentLat ?: prefs.centerLat
+            val lon = tourUiState.value.currentLon ?: prefs.centerLon
+            tourEngine.markManualScan(lat, lon)
+            tourEngine.setScanningPitStops(true, "Scanning washrooms, fuel/EV, rest areas & shops...")
+            repo.discoverPitStopsAround(lat, lon, maxOf(prefs.radiusKm, 5.0))
+                .onSuccess { count ->
+                    tourEngine.setScanningPitStops(false, "Found $count pit stop(s) nearby")
+                    _snackbarEvents.tryEmit("Found $count nearby pit stop(s)")
+                }
+                .onFailure { err ->
+                    tourEngine.setScanningPitStops(false, err.message ?: "Pit-stop scan unavailable")
+                    _snackbarEvents.tryEmit(err.message ?: "Pit-stop scan unavailable")
+                }
+        }
+    }
+
+    fun logTourMoment(
+        placeId: String?,
+        placeName: String,
+        category: String,
+        subType: String,
+        lat: Double,
+        lon: Double,
+        note: String,
+        photoUri: String
+    ) {
+        viewModelScope.launch {
+            val sid = tourUiState.value.activeSessionId ?: return@launch
+            repo.logTourMoment(sid, placeId, placeName, category, subType, lat, lon, note, photoUri)
+            tourEngine.incrementMomentCount()
+            _snackbarEvents.tryEmit("Added \"$placeName\" to tour story")
+        }
+    }
+
+    fun deleteTourMoment(momentId: Long) = viewModelScope.launch {
+        repo.deleteTourMoment(momentId)
+    }
+
+    fun deleteTourSession(sessionId: Long) = viewModelScope.launch {
+        repo.deleteTourSession(sessionId)
+        _snackbarEvents.tryEmit("Deleted tour recording")
+    }
+
+    fun clearLiveDiscoveryData() = viewModelScope.launch {
+        repo.clearLiveDiscoveryOnly()
+        _snackbarEvents.tryEmit("Cleared live discoveries — saved spots & tour stories kept safe")
+    }
+
+    fun generateTourStoryScript(sessionId: Long) = viewModelScope.launch {
+        _snackbarEvents.tryEmit("Writing story script...")
+        repo.generateTourStoryScript(sessionId)
+            .onSuccess { engine -> _snackbarEvents.tryEmit("Story updated via $engine") }
+            .onFailure { _snackbarEvents.tryEmit(it.message ?: "Story generation failed") }
+    }
+
+    fun saveCustomTourStoryScript(sessionId: Long, script: String) = viewModelScope.launch {
+        repo.saveCustomTourStoryScript(sessionId, script)
+        _snackbarEvents.tryEmit("Saved script edits")
+    }
+
+    fun generateTourCollage(sessionId: Long) = viewModelScope.launch {
+        _isRenderingStoryMedia.value = true
+        _storyRenderStatus.value = "Composing trip collage poster..."
+        _storyRenderProgress.value = 0.5f
+        repo.exportTripCollage(sessionId)
+            .onSuccess {
+                _storyRenderProgress.value = 1f
+                _storyRenderStatus.value = "Collage saved to Pictures/RoamScout"
+                _snackbarEvents.tryEmit("Trip collage PNG saved & ready to share")
+            }
+            .onFailure {
+                _storyRenderStatus.value = "Collage failed: ${it.message}"
+                _snackbarEvents.tryEmit(it.message ?: "Collage export failed")
+            }
+        _isRenderingStoryMedia.value = false
+    }
+
+    fun generateTourVideo(sessionId: Long) = viewModelScope.launch {
+        _isRenderingStoryMedia.value = true
+        _storyRenderProgress.value = 0.05f
+        _storyRenderStatus.value = "Starting local H.264 video encoder..."
+        repo.exportTripVideo(sessionId) { progress, status ->
+            _storyRenderProgress.value = progress
+            _storyRenderStatus.value = status
+        }.onSuccess {
+            _storyRenderProgress.value = 1f
+            _storyRenderStatus.value = "Video story saved to Movies/RoamScout"
+            _snackbarEvents.tryEmit("MP4 story video rendered on-device!")
+        }.onFailure {
+            _storyRenderStatus.value = "Video failed: ${it.message}"
+            _snackbarEvents.tryEmit(it.message ?: "Video export failed")
+        }
+        _isRenderingStoryMedia.value = false
+    }
+
+    // --- Tour & Ollama Settings Setters ---
+    fun setTourAutoScanKm(km: Double) = viewModelScope.launch { repo.prefsRepo.setTourAutoScanKm(km) }
+    fun setTourBreakIntervalMin(min: Int) = viewModelScope.launch { repo.prefsRepo.setTourBreakIntervalMin(min) }
+    fun setTourKeepLiveOnly(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourKeepLiveOnly(enabled) }
+    fun setTourAutoClearOnStop(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourAutoClearOnStop(enabled) }
+    fun setTourShowWashrooms(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowWashrooms(enabled) }
+    fun setTourShowFuelEv(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowFuelEv(enabled) }
+    fun setTourShowRestAreas(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowRestAreas(enabled) }
+    fun setTourShowShops(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowShops(enabled) }
+    fun setTourShowMedical(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowMedical(enabled) }
+    fun setTourShowParking(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowParking(enabled) }
+    fun setOllamaConfig(endpoint: String, modelName: String) = viewModelScope.launch {
+        repo.prefsRepo.setOllamaConfig(endpoint, modelName)
+        _snackbarEvents.tryEmit("Saved local Ollama narration settings")
     }
 }
