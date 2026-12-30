@@ -92,6 +92,31 @@ object GoogleMapsIntentHelper {
         }
     }
 
+    fun openStreetView(
+        context: Context,
+        lat: Double,
+        lon: Double,
+        headingDeg: Int = 0
+    ) {
+        val h = ((headingDeg % 360) + 360) % 360
+        val panoUri = Uri.parse(
+            String.format(Locale.US, "google.streetview:cbll=%.6f,%.6f&cbp=1,%d,,0,0", lat, lon, h)
+        )
+        val appIntent = Intent(Intent.ACTION_VIEW, panoUri).apply {
+            setPackage(GOOGLE_MAPS_PACKAGE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val opened = runCatching { context.startActivity(appIntent) }.isSuccess
+        if (opened) return
+
+        val webPano = Uri.parse(
+            String.format(Locale.US, "https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=%.6f,%.6f&heading=%d&pitch=0", lat, lon, h)
+        )
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, webPano).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
     fun openGoogleMapsAppForPicking(context: Context): Boolean {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(GOOGLE_MAPS_PACKAGE)
         if (launchIntent != null) {

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.RestaurantMenu
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Visibility
@@ -83,6 +84,8 @@ import com.example.ui.components.GuardedDrawableImage
 import com.example.ui.components.PlaceTypeBadge
 import com.example.ui.components.SandboxBrowserDialog
 import com.example.ui.components.ScheduleStopBottomSheet
+import com.example.ui.components.StreetViewExplorerSheet
+import com.example.ui.components.StreetViewTarget
 import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
@@ -125,6 +128,7 @@ fun PlaceDetailScreen(
     val context = LocalContext.current
     var sandboxUrl by remember { mutableStateOf<String?>(null) }
     var showScheduleSheet by remember { mutableStateOf(false) }
+    var showStreetView by remember { mutableStateOf(false) }
 
     if (place == null) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -152,6 +156,15 @@ fun PlaceDetailScreen(
             preselectedPlace = place,
             onSave = onScheduleStop,
             onDismiss = { showScheduleSheet = false }
+        )
+    }
+
+    if (showStreetView) {
+        StreetViewExplorerSheet(
+            initialTarget = StreetViewTarget.fromPlace(place),
+            upcomingTargets = emptyList(),
+            isOffline = networkStatus.effectiveOffline,
+            onDismiss = { showStreetView = false }
         )
     }
 
@@ -326,6 +339,13 @@ fun PlaceDetailScreen(
                         Icon(Icons.Rounded.Map, contentDescription = "Open in installed Google Maps app", modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Maps")
+                    }
+
+                    androidx.compose.material3.FilledTonalIconButton(
+                        onClick = { showStreetView = true },
+                        modifier = Modifier.testTag("detail_street_view_button")
+                    ) {
+                        Icon(Icons.Rounded.Streetview, contentDescription = "Live Street View & Aerial Z18")
                     }
 
                     androidx.compose.material3.FilledTonalIconButton(

@@ -5,6 +5,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.view.ViewGroup
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -36,7 +37,11 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.Restaurant
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -55,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,21 +83,28 @@ import com.example.data.model.AppPreferences
 import com.example.data.model.NetworkStatus
 import com.example.data.model.TileCacheProgress
 import com.example.data.remote.GoogleMapsIntentHelper
+import com.example.data.remote.MapLayerType
 import com.example.data.remote.OsmTileCacheHelper
 import com.example.ui.Formatters
 import com.example.ui.components.GoogleMapsEmbedView
 import com.example.ui.components.PlaceTypeBadge
 import com.example.ui.components.PlaceTypeDot
 import com.example.ui.components.PlaceTypeVisuals
+import com.example.ui.components.StreetViewExplorerSheet
+import com.example.ui.components.StreetViewTarget
 import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import org.osmdroid.events.MapEventsReceiver
+import org.osmdroid.events.MapListener
+import org.osmdroid.events.ScrollEvent
+import org.osmdroid.events.ZoomEvent
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun MapScreen(
@@ -113,10 +126,14 @@ fun MapScreen(
     var selectedPlace by remember { mutableStateOf<PlaceEntity?>(null) }
     var radiusSlider by remember(prefs.radiusKm) { mutableFloatStateOf(prefs.radiusKm.toFloat()) }
 
-    // Map engine toggle: live keyless Google Maps when online, CartoDB Voyager offline cache map when offline
-    var useGoogleMaps by remember { mutableStateOf(!networkStatus.effectiveOffline) }
+    // Default to native crisp Street Detail tiles so the map is ALWAYS visible immediately (no blank WebView)
+    var activeLayer by remember { mutableStateOf(MapLayerType.STREET) }
+    val useGoogleMaps = activeLayer == MapLayerType.GOOGLE_LIVE && !networkStatus.effectiveOffline
+    var currentZoom by remember { mutableDoubleStateOf(14.5) }
+    var showZoomPresets by remember { mutableStateOf(false) }
+    var streetViewTarget by remember { mutableStateOf<StreetViewTarget?>(null) }
 
-    // Advanced map filter state: empty categories = both Sights & Restaurants shown
+    // Advanced map filter state: empty categories = all shown
     var selectedCategories by remember { mutableStateOf(emptySet<String>()) }
     var onlyBookmarkedItinerary by remember { mutableStateOf(false) }
 
@@ -177,11 +194,41 @@ fun MapScreen(
 
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(OsmTileCacheHelper.VOYAGER_TILE_SOURCE)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setTileSource(OsmTileCacheHelper.tileSourceFor(MapLayerType.STREET))
             setMultiTouchControls(true)
+            isTilesScaledToDpi = true
+            isHorizontalMapRepetitionEnabled = false
+            isVerticalMapRepetitionEnabled = false
+            minZoomLevel = 3.0
+            maxZoomLevel = 20.0
             setUseDataConnection(!networkStatus.effectiveOffline)
-            controller.setZoom(13.8)
+            controller.setZoom(14.5)
             controller.setCenter(GeoPoint(prefs.centerLat, prefs.centerLon))
+            addMapListener(object : MapListener {
+                override fun onScroll(event: ScrollEvent?): Boolean = false
+                override fun onZoom(event: ZoomEvent?): Boolean {
+                    event?.zoomLevel?.let { currentZoom = it }
+                    return false
+                }
+            })
+            onResume()
+        }
+    }
+
+    LaunchedEffect(activeLayer) {
+        if (activeLayer != MapLayerType.GOOGLE_LIVE) {
+            val source = OsmTileCacheHelper.tileSourceFor(activeLayer)
+            mapView.setTileSource(source)
+            mapView.maxZoomLevel = source.maximumZoomLevel.toDouble()
+            if (currentZoom > source.maximumZoomLevel) {
+                mapView.controller.setZoom(source.maximumZoomLevel.toDouble())
+                currentZoom = source.maximumZoomLevel.toDouble()
+            }
+            mapView.invalidate()
         }
     }
 
@@ -190,8 +237,8 @@ fun MapScreen(
     }
 
     LaunchedEffect(networkStatus.effectiveOffline) {
-        if (networkStatus.effectiveOffline && useGoogleMaps) {
-            useGoogleMaps = false
+        if (networkStatus.effectiveOffline && activeLayer == MapLayerType.GOOGLE_LIVE) {
+            activeLayer = MapLayerType.STREET
         }
     }
 
@@ -210,24 +257,43 @@ fun MapScreen(
         }
     }
 
+    // Street View & Future Area Explorer Bottom Sheet
+    streetViewTarget?.let { target ->
+        val upcoming = remember(visiblePlaces, target.id) {
+            visiblePlaces
+                .sortedBy { it.distanceKm }
+                .take(15)
+                .map { StreetViewTarget.fromPlace(it) }
+        }
+        StreetViewExplorerSheet(
+            initialTarget = target,
+            upcomingTargets = upcoming,
+            isOffline = networkStatus.effectiveOffline,
+            onDismiss = { streetViewTarget = null }
+        )
+    }
+
+    fun applyZoom(newZoom: Double) {
+        val maxZ = if (useGoogleMaps) 20.0 else OsmTileCacheHelper.tileSourceFor(activeLayer).maximumZoomLevel.toDouble()
+        val clamped = newZoom.coerceIn(3.0, maxZ)
+        currentZoom = clamped
+        if (!useGoogleMaps) {
+            mapView.controller.animateTo(mapView.mapCenter, clamped, 220L)
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
-        if (useGoogleMaps && !networkStatus.effectiveOffline) {
+        if (useGoogleMaps) {
             val focusLat = selectedPlace?.lat ?: prefs.centerLat
             val focusLon = selectedPlace?.lon ?: prefs.centerLon
             val focusLabel = selectedPlace?.name ?: prefs.centerLabel
-            val zoomLevel = when {
-                selectedPlace != null -> 16
-                radiusSlider <= 1.5f -> 15
-                radiusSlider <= 4f -> 14
-                radiusSlider <= 8f -> 13
-                else -> 12
-            }
             GoogleMapsEmbedView(
                 centerLat = focusLat,
                 centerLon = focusLon,
                 queryLabel = focusLabel,
-                zoom = zoomLevel,
+                zoom = currentZoom.roundToInt().coerceIn(4, 20),
                 langCode = prefs.baseLanguageCode,
+                onSwitchToNativeMap = { activeLayer = MapLayerType.STREET },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -376,43 +442,47 @@ fun MapScreen(
                 }
             }
 
-            // Map Mode Switcher + Advanced Layer Filter Chips
+            // Map Layer Switcher (Street / Roads / Satellite / Topo / Google) + Advanced Filter Chips
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.testTag("map_layer_chips_row")
+            ) {
+                items(MapLayerType.entries.size) { idx ->
+                    val layer = MapLayerType.entries[idx]
+                    val isSelected = activeLayer == layer
+                    val isEnabled = layer != MapLayerType.GOOGLE_LIVE || !networkStatus.effectiveOffline
+                    FilterChip(
+                        selected = isSelected,
+                        enabled = isEnabled,
+                        onClick = { activeLayer = layer },
+                        label = { Text(layer.shortLabel) },
+                        leadingIcon = if (idx == 0) {
+                            {
+                                Icon(Icons.Rounded.Layers, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                        } else null,
+                        elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            selectedContainerColor = if (layer == MapLayerType.GOOGLE_LIVE) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = Color.White,
+                            selectedLeadingIconColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("map_layer_${layer.name.lowercase()}")
+                    )
+                }
+            }
+
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.testTag("map_filter_chips_row")
             ) {
-                item {
-                    FilterChip(
-                        selected = useGoogleMaps && !networkStatus.effectiveOffline,
-                        enabled = !networkStatus.effectiveOffline,
-                        onClick = { useGoogleMaps = !useGoogleMaps },
-                        label = { Text(if (useGoogleMaps && !networkStatus.effectiveOffline) "Google Maps" else "Switch to Google") },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.Map,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-                            selectedContainerColor = MaterialTheme.colorScheme.tertiary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onTertiary,
-                            selectedLeadingIconColor = MaterialTheme.colorScheme.onTertiary
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = !networkStatus.effectiveOffline,
-                            selected = useGoogleMaps && !networkStatus.effectiveOffline,
-                            borderColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("map_mode_google_chip")
-                    )
-                }
 
                 item {
                     FilterChip(
@@ -581,6 +651,156 @@ fun MapScreen(
             }
         }
 
+        // Industrial Precision Zoom Rail + Live Street View Launcher (right side)
+        val zoomInt = currentZoom.roundToInt()
+        val zoomScaleLabel = when {
+            zoomInt >= 19 -> "BLDG"
+            zoomInt >= 17 -> "STREET"
+            zoomInt >= 14 -> "AREA"
+            zoomInt >= 11 -> "CITY"
+            else -> "REGION"
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 12.dp, top = 70.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xE8101C22),
+                shadowElevation = 6.dp,
+                border = BorderStroke(1.dp, Color(0x557BE3D9)),
+                modifier = Modifier.testTag("industrial_zoom_rail")
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                ) {
+                    IconButton(
+                        onClick = { applyZoom(currentZoom + 1.0) },
+                        modifier = Modifier.testTag("map_zoom_in_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Zoom in", tint = Color.White)
+                    }
+                    Surface(
+                        onClick = { showZoomPresets = !showZoomPresets },
+                        color = Color(0xFF1B3A42),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .heightIn(min = 48.dp)
+                            .testTag("map_zoom_level_badge")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = "Z$zoomInt",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF7BE3D9)
+                            )
+                            Text(
+                                text = zoomScaleLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFD6E6E8)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { applyZoom(currentZoom - 1.0) },
+                        modifier = Modifier.testTag("map_zoom_out_button")
+                    ) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "Zoom out", tint = Color.White)
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = showZoomPresets) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xE8101C22),
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, Color(0x557BE3D9))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            11.0 to "City",
+                            14.0 to "Area",
+                            17.0 to "Street",
+                            19.0 to "Detail"
+                        ).forEach { (presetZ, label) ->
+                            val activePreset = zoomInt == presetZ.toInt()
+                            Surface(
+                                onClick = {
+                                    applyZoom(presetZ)
+                                    showZoomPresets = false
+                                },
+                                color = if (activePreset) Color(0xFF7BE3D9) else Color(0x33FFFFFF),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("zoom_preset_${label.lowercase()}")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "$label Z${presetZ.toInt()}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (activePreset) Color(0xFF0A1D24) else Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Live Street View & Future Area Launcher
+            Surface(
+                onClick = {
+                    val target = selectedPlace
+                    streetViewTarget = if (target != null) {
+                        StreetViewTarget.fromPlace(target)
+                    } else {
+                        StreetViewTarget(
+                            id = "center_${prefs.centerLat}_${prefs.centerLon}",
+                            name = prefs.centerLabel,
+                            category = "TOURIST",
+                            subType = "Area Focus",
+                            lat = prefs.centerLat,
+                            lon = prefs.centerLon,
+                            distanceKm = 0.0
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondary,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(52.dp)
+                    .testTag("map_street_view_fab")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Rounded.Streetview,
+                        contentDescription = "Open live Street View & future area preview",
+                        tint = MaterialTheme.colorScheme.onSecondary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        }
+
         // Bottom Area Control & Selected Place Card
         Column(
             modifier = Modifier
@@ -706,6 +926,12 @@ fun MapScreen(
                                         }
                                     }
                                 }
+                            }
+                            IconButton(
+                                onClick = { streetViewTarget = StreetViewTarget.fromPlace(place) },
+                                modifier = Modifier.testTag("map_preview_street_view")
+                            ) {
+                                Icon(Icons.Rounded.Streetview, contentDescription = "Live Street View", tint = MaterialTheme.colorScheme.secondary)
                             }
                             IconButton(
                                 onClick = {
